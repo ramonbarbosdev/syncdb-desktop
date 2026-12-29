@@ -85,6 +85,50 @@ function run(command, cwd) {
   });
 }
 
+function sleepSync(seconds) {
+  if (seconds <= 0) {
+    return;
+  }
+  if (process.platform === 'win32') {
+    execSync(`powershell -NoProfile -Command "Start-Sleep -Seconds ${seconds}"`, {
+      stdio: 'ignore',
+    });
+    return;
+  }
+  execSync(`sleep ${seconds}`, { stdio: 'ignore' });
+}
+
+function runWithRetry(command, cwd, options = {}) {
+  const maxAttempts = options.maxAttempts ?? 5;
+  const baseDelaySeconds = options.baseDelaySeconds ?? 20;
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      if (attempt === 1) {
+        run(command, cwd);
+      } else {
+        console.log(`\n> ${command} (tentativa ${attempt}/${maxAttempts})`);
+        execSync(command, { cwd, stdio: 'inherit', shell: true });
+      }
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts) {
+        break;
+      }
+      const wait = baseDelaySeconds * attempt;
+      console.warn(
+        `\nComando falhou (código ${err.status ?? '?'}). ` +
+          `Se for Maven Central (429), aguardando ${wait}s antes de repetir...`
+      );
+      sleepSync(wait);
+    }
+  }
+
+  throw lastError;
+}
+
 function existsOrFail(targetPath, message) {
   if (!fs.existsSync(targetPath)) {
     throw new Error(`${message}\nCaminho: ${targetPath}`);
@@ -241,25 +285,19 @@ function getMavenCommand(projectRoot) {
     return process.env.MAVEN_CMD;
   }
 
-  const inCi =
-    process.env.GITHUB_ACTIONS === 'true' || process.env.CI === 'true';
-
-  if (inCi) {
-    return 'mvn clean package -DskipTests';
-  }
-
   const windowsWrapper = path.resolve(projectRoot, 'mvnw.cmd');
   const unixWrapper = path.resolve(projectRoot, 'mvnw');
+  const mvnGoals = 'clean package -DskipTests -B';
 
   if (process.platform === 'win32' && fs.existsSync(windowsWrapper)) {
-    return 'mvnw.cmd clean package -DskipTests';
+    return `mvnw.cmd ${mvnGoals}`;
   }
 
   if (process.platform !== 'win32' && fs.existsSync(unixWrapper)) {
-    return './mvnw clean package -DskipTests';
+    return `./mvnw ${mvnGoals}`;
   }
 
-  return 'mvn clean package -DskipTests';
+  return `mvn ${mvnGoals}`;
 }
 
 existsOrFail(frontRoot, 'Projeto frontend nao encontrado.');
@@ -298,7 +336,7 @@ console.log(
 console.log('\nBuildando API Spring Boot...');
 const mavenCommand = getMavenCommand(apiRoot);
 console.log(`Comando Maven: ${mavenCommand}`);
-run(mavenCommand, apiRoot);
+runWithRetry(mavenCommand, apiRoot, { maxAttempts: 5, baseDelaySeconds: 25 });
 
 existsOrFail(apiTarget, 'Pasta target da API nao encontrada.');
 
